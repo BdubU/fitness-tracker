@@ -1,9 +1,11 @@
+import { useKeepAwake } from 'expo-keep-awake';
 import { useLocalSearchParams } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   FlatList,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   SafeAreaView,
@@ -15,7 +17,7 @@ import {
   View,
 } from 'react-native';
 // Change to '../../../utils/storage' if this file is inside src/app/(tabs)/index.tsx
-import { loadSets, LoggedSet, saveSets } from '../../utils/storage';
+import { getTodayDateKey, loadSets, LoggedSet, saveSets } from '../../utils/storage';
 
 const REST_PRESETS = [60, 90, 120];
 const EXERCISE_PRESETS = [
@@ -26,8 +28,43 @@ const EXERCISE_PRESETS = [
   'Barbell Row',
   'Pull-Ups',
 ];
+const STANDARD_PLATES = [45, 35, 25, 10, 5, 2.5];
+const BARBELL_WEIGHT = 45;
+
+function roundToNearest5(value: number): number {
+  return Math.max(BARBELL_WEIGHT, Math.round(value / 5) * 5);
+}
+
+function calculatePlatesPerSide(totalWeight: number): {
+  plates: { weight: number; count: number }[];
+  remainder: number;
+  achievableWeight: number;
+} {
+  if (totalWeight <= BARBELL_WEIGHT) {
+    return { plates: [], remainder: 0, achievableWeight: BARBELL_WEIGHT };
+  }
+
+  let perSide = (totalWeight - BARBELL_WEIGHT) / 2;
+  const plates: { weight: number; count: number }[] = [];
+
+  for (const plate of STANDARD_PLATES) {
+    const count = Math.floor(perSide / plate);
+    if (count > 0) {
+      plates.push({ weight: plate, count });
+      perSide = Math.round((perSide - count * plate) * 100) / 100;
+    }
+  }
+
+  const loadedPerSide = plates.reduce((sum, p) => sum + p.weight * p.count, 0);
+  return {
+    plates,
+    remainder: perSide * 2,
+    achievableWeight: BARBELL_WEIGHT + loadedPerSide * 2,
+  };
+}
 
 export default function WorkoutLoggerScreen() {
+  useKeepAwake(); // Prevent screen from sleeping during workouts
   const { presetExercise } = useLocalSearchParams<{ presetExercise?: string }>();
 
   const [exercise, setExercise] = useState('');
@@ -38,6 +75,10 @@ export default function WorkoutLoggerScreen() {
   // Rest timer state
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [timerActive, setTimerActive] = useState(false);
+
+  // Plate calculator modal state
+  const [plateModalVisible, setPlateModalVisible] = useState(false);
+  const [calcTargetWeight, setCalcTargetWeight] = useState('135');
 
   // Fill exercise input when navigated from Routines tab
   useEffect(() => {
@@ -71,6 +112,94 @@ export default function WorkoutLoggerScreen() {
     return () => clearInterval(interval);
   }, [timerActive, secondsLeft]);
 
+  // Find most recent logged set matching the current exercise input
+  const lastMatchingSet = useMemo(() => {
+    const query = exercise.trim().toLowerCase();
+    if (!query) return null;
+    return sets.find((s) => s.exercise.trim().toLowerCase() === query) || null;
+  }, [exercise, sets]);
+
+  const plateBreakdown = useMemo(() => {
+    const numeric = parseFloat(calcTargetWeight) || 0;
+    return calculatePlatesPerSide(numeric);
+  }, [calcTargetWeight]);
+
+  const openPlateCalculator = () => {
+    const current = parseFloat(weight);
+    if (!isNaN(current) && current > 0) {
+      setCalcTargetWeight(String(current));
+    } else if (lastMatchingSet && parseFloat(lastMatchingSet.weight) > 0) {
+      setCalcTargetWeight(lastMatchingSet.weight);
+    }
+    setPlateModalVisible(true);
+  };
+
+  const applyCalculatedWeight = () => {
+    setWeight(String(plateBreakdown.achievableWeight));
+    setPlateModalVisible(false);
+  };
+
+  const applyOverloadWeight = (delta: number) => {
+    if (!lastMatchingSet) return;
+    const prevWeight = parseFloat(lastMatchingSet.weight) || 0;
+    setWeight(String(prevWeight + delta));
+    if (!reps && lastMatchingSet.reps) {
+      setReps(lastMatchingSet.reps);
+    }
+  };
+
+  const handleGenerateWarmup = async () => {
+    const trimmedExercise = exercise.trim();
+    const workingWeight = parseFloat(weight);
+
+    if (!trimmedExercise) {
+      Alert.alert('Missing Exercise', 'Select or enter an exercise name first.');
+      return;
+    }
+    if (isNaN(workingWeight) || workingWeight <= BARBELL_WEIGHT) {
+      Alert.alert(
+        'Enter Working Weight',
+        `Enter a working weight above ${BARBELL_WEIGHT} lbs to generate ramp-up sets.`
+      );
+      return;
+    }
+
+    const now = Date.now();
+    const timeLabel = new Date().toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const todayKey = getTodayDateKey();
+
+    const stages = [
+      { weight: BARBELL_WEIGHT, reps: '10' },
+      { weight: roundToNearest5(workingWeight * 0.5), reps: '8' },
+      { weight: roundToNearest5(workingWeight * 0.7), reps: '5' },
+      { weight: roundToNearest5(workingWeight * 0.85), reps: '2' },
+    ];
+
+    // Deduplicate adjacent identical weights for lighter working sets (e.g., 95 lbs)
+    const uniqueStages = stages.filter(
+      (stage, index, arr) => index === 0 || stage.weight !== arr[index - 1].weight
+    );
+
+    const warmupSets: LoggedSet[] = uniqueStages
+      .map((stage, idx) => ({
+        id: `${now}_wu_${idx}`,
+        exercise: `${trimmedExercise} (Warm-up)`,
+        weight: String(stage.weight),
+        reps: stage.reps,
+        completed: false,
+        timestamp: timeLabel,
+        dateKey: todayKey,
+      }))
+      .reverse();
+
+    const updated = [...warmupSets, ...sets];
+    setSets(updated);
+    await saveSets(updated);
+  };
+
   const startTimer = (duration: number) => {
     Vibration.cancel();
     setSecondsLeft(duration);
@@ -97,6 +226,7 @@ export default function WorkoutLoggerScreen() {
       reps: reps.trim() || '0',
       completed: true,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      dateKey: getTodayDateKey(),
     };
 
     const updated = [newSet, ...sets];
@@ -162,8 +292,19 @@ export default function WorkoutLoggerScreen() {
 
         {/* Log Set Form */}
         <View style={styles.formCard}>
-          <Text style={styles.sectionTitle}>Log a Set</Text>
+          <View style={styles.formHeaderRow}>
+            <Text style={styles.sectionTitle}>Log a Set</Text>
+            <View style={styles.utilityRow}>
+              <Pressable style={styles.warmupTrigger} onPress={handleGenerateWarmup}>
+                <Text style={styles.warmupTriggerText}>Warm-Up</Text>
+              </Pressable>
+              <Pressable style={styles.plateCalcTrigger} onPress={openPlateCalculator}>
+                <Text style={styles.plateCalcTriggerText}>Plate Calc</Text>
+              </Pressable>
+            </View>
+          </View>
 
+          {/* Quick-Select Exercise Chips */}
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
@@ -184,6 +325,32 @@ export default function WorkoutLoggerScreen() {
               );
             })}
           </ScrollView>
+
+          {/* Progressive Overload Last-Set Banner */}
+          {lastMatchingSet && (
+            <View style={styles.overloadBanner}>
+              <Text style={styles.overloadText}>
+                Last:{' '}
+                <Text style={styles.overloadBold}>
+                  {lastMatchingSet.weight} lbs × {lastMatchingSet.reps}
+                </Text>
+              </Text>
+              <View style={styles.overloadActions}>
+                <Pressable
+                  style={styles.overloadChip}
+                  onPress={() => applyOverloadWeight(0)}
+                >
+                  <Text style={styles.overloadChipText}>Match</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.overloadChip, styles.overloadChipBoost]}
+                  onPress={() => applyOverloadWeight(5)}
+                >
+                  <Text style={styles.overloadChipBoostText}>+5 lbs</Text>
+                </Pressable>
+              </View>
+            </View>
+          )}
 
           <TextInput
             style={styles.input}
@@ -245,6 +412,73 @@ export default function WorkoutLoggerScreen() {
             </View>
           )}
         />
+
+        {/* Barbell Plate Calculator Modal */}
+        <Modal
+          visible={plateModalVisible}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setPlateModalVisible(false)}
+        >
+          <View style={styles.modalBackdrop}>
+            <View style={styles.modalCard}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>Barbell Plate Calculator</Text>
+                <Pressable onPress={() => setPlateModalVisible(false)}>
+                  <Text style={styles.modalClose}>✕</Text>
+                </Pressable>
+              </View>
+
+              <Text style={styles.modalSubtitle}>
+                Standard {BARBELL_WEIGHT} lb Olympic barbell • Plates shown per side
+              </Text>
+
+              <TextInput
+                style={styles.modalInput}
+                placeholder="Target Total Weight (lbs)"
+                placeholderTextColor="#888"
+                keyboardType="numeric"
+                value={calcTargetWeight}
+                onChangeText={setCalcTargetWeight}
+              />
+
+              <View style={styles.plateResultBox}>
+                {parseFloat(calcTargetWeight) < BARBELL_WEIGHT ? (
+                  <Text style={styles.plateEmptyText}>
+                    Enter at least {BARBELL_WEIGHT} lbs (empty bar weight).
+                  </Text>
+                ) : plateBreakdown.plates.length === 0 ? (
+                  <Text style={styles.plateEmptyText}>
+                    Empty {BARBELL_WEIGHT} lb bar (no plates needed).
+                  </Text>
+                ) : (
+                  <>
+                    <Text style={styles.perSideHeader}>Load on EACH side:</Text>
+                    <View style={styles.plateBadgesRow}>
+                      {plateBreakdown.plates.map((p) => (
+                        <View key={p.weight} style={styles.plateBadge}>
+                          <Text style={styles.plateBadgeCount}>{p.count}×</Text>
+                          <Text style={styles.plateBadgeWeight}>{p.weight} lb</Text>
+                        </View>
+                      ))}
+                    </View>
+                    {plateBreakdown.remainder > 0 && (
+                      <Text style={styles.remainderNote}>
+                        Closest loadable weight: {plateBreakdown.achievableWeight} lbs
+                      </Text>
+                    )}
+                  </>
+                )}
+              </View>
+
+              <Pressable style={styles.applyWeightButton} onPress={applyCalculatedWeight}>
+                <Text style={styles.applyWeightText}>
+                  Use {plateBreakdown.achievableWeight} lbs in Logger
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
@@ -321,11 +555,46 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#2C2C2C',
   },
+  formHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
   sectionTitle: {
     color: '#F9FAFB',
     fontSize: 16,
     fontWeight: '700',
-    marginBottom: 10,
+  },
+  utilityRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  warmupTrigger: {
+    backgroundColor: '#2A2A2A',
+    paddingVertical: 4,
+    paddingHorizontal: 10,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#F59E0B',
+  },
+  warmupTriggerText: {
+    color: '#FBBF24',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  plateCalcTrigger: {
+    backgroundColor: '#2A2A2A',
+    paddingVertical: 4,
+    paddingHorizontal: 10,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#3B82F6',
+  },
+  plateCalcTriggerText: {
+    color: '#60A5FA',
+    fontSize: 12,
+    fontWeight: '700',
   },
   chipsRow: {
     gap: 8,
@@ -350,6 +619,49 @@ const styles = StyleSheet.create({
   },
   chipTextSelected: {
     color: '#FFFFFF',
+  },
+  overloadBanner: {
+    backgroundColor: '#172554',
+    borderRadius: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    marginBottom: 10,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#1E40AF',
+  },
+  overloadText: {
+    color: '#BFDBFE',
+    fontSize: 13,
+  },
+  overloadBold: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+  },
+  overloadActions: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  overloadChip: {
+    backgroundColor: '#1E3A8A',
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+    borderRadius: 6,
+  },
+  overloadChipText: {
+    color: '#DBEAFE',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  overloadChipBoost: {
+    backgroundColor: '#16A34A',
+  },
+  overloadChipBoostText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
   },
   input: {
     backgroundColor: '#2A2A2A',
@@ -429,6 +741,106 @@ const styles = StyleSheet.create({
   deleteText: {
     color: '#EF4444',
     fontSize: 16,
+    fontWeight: '700',
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.75)',
+    justifyContent: 'center',
+    paddingHorizontal: 20,
+  },
+  modalCard: {
+    backgroundColor: '#1E1E1E',
+    borderRadius: 14,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: '#333',
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  modalTitle: {
+    color: '#F9FAFB',
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  modalClose: {
+    color: '#9CA3AF',
+    fontSize: 18,
+    padding: 4,
+  },
+  modalSubtitle: {
+    color: '#9CA3AF',
+    fontSize: 12,
+    marginTop: 4,
+    marginBottom: 12,
+  },
+  modalInput: {
+    backgroundColor: '#2A2A2A',
+    color: '#FFF',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 16,
+    fontWeight: '700',
+    marginBottom: 12,
+  },
+  plateResultBox: {
+    backgroundColor: '#141414',
+    borderRadius: 10,
+    padding: 14,
+    marginBottom: 14,
+    borderWidth: 1,
+    borderColor: '#2A2A2A',
+  },
+  perSideHeader: {
+    color: '#D1D5DB',
+    fontSize: 12,
+    fontWeight: '700',
+    marginBottom: 8,
+  },
+  plateBadgesRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  plateBadge: {
+    backgroundColor: '#1D4ED8',
+    borderRadius: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+  },
+  plateBadgeCount: {
+    color: '#93C5FD',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  plateBadgeWeight: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  plateEmptyText: {
+    color: '#9CA3AF',
+    fontSize: 13,
+  },
+  remainderNote: {
+    color: '#F59E0B',
+    fontSize: 12,
+    marginTop: 8,
+  },
+  applyWeightButton: {
+    backgroundColor: '#16A34A',
+    borderRadius: 8,
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  applyWeightText: {
+    color: '#FFFFFF',
+    fontSize: 14,
     fontWeight: '700',
   },
 });
